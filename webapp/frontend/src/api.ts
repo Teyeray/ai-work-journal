@@ -253,6 +253,32 @@ export interface Override {
   superseded_by: number | null;
 }
 
+export interface DidaTask {
+  id: string;
+  title: string;
+  start: string | null;
+  due: string | null;
+  at: string | null;
+  all_day: boolean;
+  priority: number;
+  done: boolean;
+  done_at: string | null;
+  project: string;
+  column: string;
+  tags: string[];
+}
+
+/** One day of Dida365 tasks (app/dida.py). ok=false carries the reason instead. */
+export interface DidaAgenda {
+  ok: boolean;
+  day: string;
+  tasks: DidaTask[];
+  n_tasks: number;
+  n_done: number;
+  error: string | null;
+  fetched_at?: string;
+}
+
 export interface Review {
   session_id: number;
   status: string;
@@ -358,6 +384,8 @@ export const api = {
     }).then((r) => j<{ ok: boolean }>(r)),
   screenStatus: (day?: string) =>
     fetch(`/api/v1/screen/status${day ? `?day=${day}` : ""}`).then((r) => j<ScreenStatus>(r)),
+  didaAgenda: (day: string) =>
+    fetch(`/api/v1/dida/agenda?day=${day}`).then((r) => j<DidaAgenda>(r)),
   screenRestart: () =>
     fetch("/api/v1/screen/restart", { method: "POST" }).then((r) => j<{ ok: boolean }>(r)),
   analyticsTime: (start: string, end: string) =>

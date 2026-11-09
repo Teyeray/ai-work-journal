@@ -43,5 +43,11 @@
     "keep_days": 14,
     "max_width": 1600,
     "skip_unchanged": true
+  },
+  "dida": {
+    "enabled": true,
+    "url": "https://mcp.dida365.com",
+    "timeout": 30,
+    "token": ""
   }
 }

@@ -113,6 +113,7 @@ Everything is stored in SQLite on your machine. Model calls (reports, chat, OCR)
 - 🌐 **English and Chinese UI.** One click in the header switches every page; generated insights, status messages and Ask AI answers follow the same language.
 - 📝 **Daily and weekly reports.** They are written from a template by your LLM CLI and optionally pushed to Feishu/Lark. Schedule them per weekday from the UI.
 - 💬 **Ask AI (⌘/Ctrl+J).** A tool-using chat over your history, for example "what did I ship on atlas-api last week?" or "what was I doing at 2pm on Tuesday?". It reads progressively: catalog first, then summaries, then rows, then raw text. Answers link to sessions, days and screenshots. Pick several days from the calendar in its footer as context. It can also read local code (`read_file`, `grep`, `list_dir`), run shell commands and search the web. Read-only commands run in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox (read-only filesystem, no network, secret directories hidden); anything that could change files, and any web request after local files were read, waits for you to click Allow. Turn either off with `"chat": {"local_tools": false, "web": false}` in `webapp/config.json`. To pick the model per question from a dropdown in the panel footer, list the extra model ids your endpoint serves in `"chat": {"models": ["deepseek-v4-pro", "kimi-k3"]}`; the default stays `llm_classify.chat_model` (or `model`), which web search always uses.
+- 🗓️ **Plan next to actual (Dida365).** If you keep your plan in 滴答清单 / Dida365, the 今天 page shows that day's tasks above the charts: time, priority, project, column, and which ones you finished. The chat reads them too and can add or complete tasks after you click Allow. Connect it through Dida365's MCP server in `webapp/config.local.json` with a personal access token: `{"dida": {"token": "dp_…"}}`, or set `DIDA_TOKEN`. Set `"dida": {"enabled": false}` or `"chat": {"dida": false}` to turn the card or the chat tools off; tokens never enter git.
 - 🖥️ **Screen text.** Search what was on screen, using [screenpipe](https://github.com/mediar-ai/screenpipe) or the built-in sampler, with [any OCR model behind an API](#-screen-text--pluggable-ocr).
 - 🩺 **`journal doctor`** checks collectors, OCR, keys, tools and the schedule.
 - 🧪 **`journal demo`** gives you a synthetic two weeks to explore before installing anything.
@@ -239,8 +240,8 @@ Related options:
 | `config.json` | collectors, agent folders, project roots, tool paths (shared defaults) | ✅ |
 | `config.local.json` | your machine's values; deep-merged over `config.json` | ❌ |
 | `webapp/config.json` | web app: port, time zone, classification, LLM, `ocr`, `capture`, privacy | ✅ |
-| `webapp/config.local.json` | your project seeds and switches | ❌ |
-| `<config dir>/.env` | secrets: `BAILIAN_API_KEY`, `BAILIAN_BASE_URL`, `OCR_API_KEY`, … (mode 600) | ❌ |
+| `webapp/config.local.json` | your project seeds and switches, `dida.token` | ❌ |
+| `<config dir>/.env` | secrets: `BAILIAN_API_KEY`, `BAILIAN_BASE_URL`, `OCR_API_KEY`, `DIDA_TOKEN`, … (mode 600) | ❌ |
 | `<config dir>/schedule.json` | report weekdays, written by the 日报 page | ❌ |
 
 `<config dir>` is `~/.config/ai-work-journal` on Linux, `~/Library/Application Support/ai-work-journal` on macOS and `%APPDATA%\ai-work-journal` on Windows. An existing `~/.config/ai-work-journal` is used on any OS.
@@ -284,7 +285,7 @@ flowchart LR
   TL --> API[FastAPI + SSE]
   SP --> API
   API --> UI[React dashboard]
-  API --> CHAT[Ask AI<br/>journal, file, shell and web tools]
+  API --> CHAT[Ask AI<br/>journal, file, shell, web and Dida365 tools]
   DB --> REP[daily.py / weekly.py] --> LLM[your LLM CLI] --> MD[reports/*.md] --> FS
 ```
 
@@ -298,7 +299,7 @@ osutil.py                            platform layer
 collect.py → analyze.py → daily.py   daily pipeline;  weekly.py, dashboard.py, feishu.py
 templates/                           report templates (edit freely)
 webapp/backend/app/                  adapters/ (aw, sessions, git) · timeline · projects · analytics
-                                     chat (Ask AI) · ocr · capture · reports · demo
+                                     chat (Ask AI) · dida (Dida365 MCP) · ocr · capture · reports · demo
 webapp/frontend/src/                 React + TypeScript + Vite + Tailwind + ECharts
 ```
 

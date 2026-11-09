@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analytics, auth, capture, chat, config, i18n, ocr, reports, db, ingest, llm_classify, timeline, projects, reviews
+from . import analytics, auth, capture, chat, config, dida, i18n, ocr, reports, db, ingest, llm_classify, timeline, projects, reviews
 from .adapters import sessions as sessions_mod
 from .i18n import label, tr
 from .timeutil import day_bounds, local_day_key, now_utc, parse_ts, tz
@@ -1029,6 +1029,18 @@ def screen_frame(f: str, i: Optional[int] = None):
         raise HTTPException(404, "no such frame")
     return FileResponse(path, media_type="image/jpeg" if path.suffix != ".png" else "image/png",
                         headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/api/v1/dida/agenda")
+def dida_agenda(day: str = ""):
+    """One day's Dida365 tasks for the dashboard card; never raises, the card
+    shows the reason when the server or the token is missing."""
+    try:
+        return dida.agenda(day or None)
+    except ValueError:
+        raise HTTPException(400, "bad day")
+    except dida.DidaError as e:
+        return {"ok": False, "day": day, "tasks": [], "n_tasks": 0, "n_done": 0, "error": str(e)}
 
 
 @app.get("/api/v1/events")

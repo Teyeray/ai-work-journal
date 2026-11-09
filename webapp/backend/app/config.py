@@ -85,8 +85,15 @@ LLM_CLASSIFY_ENABLED = bool(LLM_CLASSIFY["enabled"] and LLM_API_KEY and LLM_BASE
 
 GIT_AUTHORS = list(_web_cfg.get("git_authors", []))
 
+# 滴答清单 (Dida365) through its MCP server: the day's schedule on the dashboard,
+# and the task tools in the chat. The access token stays in the gitignored
+# config.local.json overlay, or in DIDA_TOKEN.
+DIDA = {"enabled": True, "url": "https://mcp.dida365.com", "timeout": 30,
+        **_web_cfg.get("dida", {})}
+DIDA_TOKEN = os.environ.get("DIDA_TOKEN") or DIDA.get("token", "")
+
 # 问 AI: local files / shell (read-only runs directly, writes need approval) and the web
-CHAT = {"local_tools": True, "web": True, **_web_cfg.get("chat", {})}
+CHAT = {"local_tools": True, "web": True, "dida": True, **_web_cfg.get("chat", {})}
 # this machine's overlay; the chat's "set as default" writes chat.default here
 WEB_LOCAL_CONFIG = WEBAPP_DIR / "config.local.json"
 # AFK shorter than this (reading, watching an agent work) still counts as your time

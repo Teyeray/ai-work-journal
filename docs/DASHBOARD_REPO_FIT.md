@@ -31,7 +31,7 @@
 
 1. **无 OCR/截图来源**。规格假设的 `screen_ocr` 在本机不存在(screenpipe 服务运行但 0 帧)。人类活动观察证据 = **ActivityWatch**(window 事件 + afk 状态),粒度秒级、连续、可靠。`Evidence` 轨的采样点 = git 提交、GitHub/飞书活动、会话消息。规格的"OCR 缺一小时→unknown"场景映射为"AW watcher 停摆区间→unknown"。
 2. **人类在场判定** = afk 桶的 `not-afk` 区间与 window 事件相交。窗口事件在 afk 期间不算人类活动(机器亮屏但人不在)。
-3. **无计划数据源**。滴答清单仅作为窗口标题出现,无 API 接入。Plan 面板 = 用户手工建立 `planned_blocks`(规格允许);无计划时 Plan adherence 显示 N/A。
+3. **计划数据源 = Dida365 MCP**。滴答清单通过 `https://mcp.dida365.com`(JSON-RPC over HTTP,Bearer 个人令牌)接入:今天页展示当日任务,问 AI 列表/增删改任务。无令牌或关闭时,Plan 面板仍可用手工 `planned_blocks`;两者都没有时 Plan adherence 显示 N/A。
 4. **LLM**: 本机唯一可用 LLM 通道是 `config.json.pi_bin`(pi headless,实际后端为远程 GLM API)。按规格"外部 LLM 显式配置"处理:`webapp/config.json` 中 `llm.enabled` 默认 true(用户既有日报管线已显式使用同一通道),发送前做密钥脱敏;可一键关闭,关闭时评分为 `unreviewed`,时间轴/统计完全不受影响。
 5. **时区**: 本机 `Asia/Singapore`(+08,无 DST)。`day_key` 按本地自然日切分;事件存储 UTC。
 6. **历史数据可用性**: AW 数据自 2026-10-05 起;更早日期只有会话/git。时间轴在这些天显示"无观察数据"状态,不虚构。

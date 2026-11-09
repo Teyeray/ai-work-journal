@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { DayPicker } from "./DayPicker";
 import { api, fmtDur, fmtHM, isCategory, projectColor } from "./api";
 import type { ScreenStatus,
-  AgentLane, Episode, CommitItem, Interval, Override, Timeline, TodayData,
+  AgentLane, DidaAgenda, Episode, CommitItem, Interval, Override, Timeline, TodayData,
 } from "./api";
 import { ActivityTimeline, endM, episodeKey, episodeTitle, startM, type Selection } from "./Timeline";
 import { useSse } from "./sse";
@@ -45,6 +45,7 @@ export function Today({ day, days, onDayChange, goTab }: {
   const [sel, setSel] = useState<Selection | null>(null);
   const [ovs, setOvs] = useState<Override[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [dida, setDida] = useState<DidaAgenda | null>(null);
   const [view, setView] = useState<[number, number]>([480, 1200]);
   const [viewDay, setViewDay] = useState<string | null>(null);
   const [hoverVisit, setHoverVisit] = useState<number | null>(null);
@@ -75,6 +76,7 @@ export function Today({ day, days, onDayChange, goTab }: {
     api.timeline(day).then(setTl).catch((e) => setErr(String(e)));
     api.today(day).then(setToday).catch(() => {});
     api.overrides(day).then((r) => setOvs(r.overrides)).catch(() => {});
+    api.didaAgenda(day).then(setDida).catch(() => setDida(null));
     if (!keepSel) { setSel(null); setTab("story"); }
   };
   useEffect(() => load(), [day]);
@@ -144,7 +146,8 @@ export function Today({ day, days, onDayChange, goTab }: {
               <div className="py-24 text-center text-[13px] text-neutral-400">{tr("加载中…", "Loading…")}</div>
             )}
           </div>
-          <div className="grid items-start gap-4 lg:grid-cols-3">
+          <DidaCard agenda={dida} day={day} />
+          <div className="grid items-start gap-4 sm:grid-cols-2 2xl:grid-cols-3">
             <AllocationCard today={today} />
             <OutcomesCard today={today} />
             <QualityCard day={day} today={today} activeOv={activeOv.length} observedSpan={tl?.observed_span ?? null} />
@@ -424,6 +427,62 @@ function SessionDetail({ session, goTab, day }: {
 }
 
 // ================= cards below the timeline =================
+
+const DIDA_URL = "https://dida365.com/webapp/#q/all/tasks";
+const DIDA_ROWS = 24;
+
+/** The day's plan from Dida365: what you meant to do, next to what you did. */
+function DidaCard({ agenda, day }: { agenda: DidaAgenda | null; day: string }) {
+  const rows = agenda?.tasks ?? [];
+  const shown = rows.slice(0, DIDA_ROWS);
+  const isToday = day === new Date().toLocaleDateString("sv");
+  const reason = agenda?.error;
+  return (
+    <div className="card px-4 py-3.5">
+      <div className="mb-2.5 flex items-baseline justify-between gap-2">
+        <h3 className="text-[14px] font-semibold text-neutral-900">{tr("滴答清单", "Dida365")}</h3>
+        <a className="text-[11.5px] text-neutral-400 hover:text-neutral-700" href={DIDA_URL}
+          target="_blank" rel="noreferrer">{isToday ? tr("全部待办", "All tasks") : tr("打开", "Open")} ↗</a>
+      </div>
+      {!agenda ? (
+        <div className="py-2 text-[12px] text-neutral-400">{tr("加载中…", "Loading…")}</div>
+      ) : !rows.length ? (
+        <div className="py-2 text-[12px] leading-relaxed text-neutral-400">
+          {reason ? tr(`未连接:${reason}`, `Not connected: ${reason}`)
+            : agenda.ok ? tr("这天没有安排", "Nothing scheduled")
+            : tr("滴答清单未启用", "Dida365 is turned off")}
+        </div>
+      ) : (
+        <ul className={shown.length > 8 ? "grid gap-x-6 gap-y-1 sm:grid-cols-2 xl:grid-cols-3" : "space-y-1"}>
+          {shown.map((t) => (
+            <li key={t.id} className="flex items-start gap-2 text-[12.5px]">
+              <span className="mt-px w-9 shrink-0 text-[11.5px] tabular-nums text-neutral-400">
+                {t.all_day ? tr("全天", "All day") : t.at ? fmtHM(t.at) : "–"}
+              </span>
+              <span className={`min-w-0 flex-1 leading-snug ${t.done ? "text-neutral-400 line-through" : "text-neutral-800"}`}>
+                {!t.done && t.priority > 0 &&
+                  <span className="mr-1 text-amber-600">{"!".repeat(Math.min(t.priority, 3))}</span>}
+                {t.title}
+              </span>
+              {(t.column || t.project) && (
+                <span className="mt-px max-w-[42%] shrink-0 truncate text-[11px] text-neutral-400">
+                  {t.column || t.project}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!!rows.length && agenda && (
+        <div className="mt-2.5 flex items-center gap-1.5 text-[11.5px] text-neutral-400">
+          <span className="tabular-nums">{tr(`${agenda.n_done}/${agenda.n_tasks} 完成`, `${agenda.n_done}/${agenda.n_tasks} done`)}</span>
+          {rows.length > shown.length && <span>· {tr(`还有 ${rows.length - shown.length} 项`, `${rows.length - shown.length} more`)}</span>}
+          {reason && <span className="truncate text-amber-600" title={reason}>{tr("部分未取到", "Partly loaded")}</span>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function AllocationCard({ today }: { today: TodayData | null }) {
   if (!today) return null;
