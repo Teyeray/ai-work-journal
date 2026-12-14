@@ -84,7 +84,8 @@ def main():
     report_path = REPORTS / f"{d.isoformat()}.md"
     prompt = PROMPT.replace("{date}", d.isoformat())
     # a previous *successful* report is never replaced by a fallback digest
-    keep = report_path.exists() and "LLM 生成失败" not in report_path.read_text(encoding="utf-8")
+    keep = report_path.exists() and "<!-- fallback -->" not in report_path.read_text(encoding="utf-8")
+    is_fallback = False
     try:
         out = run_pi(prompt, digest)
     except Exception as e:
@@ -93,10 +94,12 @@ def main():
             out = None
         else:
             print(f"report LLM failed: {e}\nfalling back to raw digest")
+            is_fallback = True
             out = f"> 警告: LLM 生成失败,以下为原始数据。\n\n" + digest.read_text(encoding="utf-8")
     if out is not None:
+        fallback_mark = "<!-- fallback -->\n" if is_fallback else ""
         header = (f"<!-- generated {dt.datetime.now(LOCAL_TZ).isoformat()} "
-                  f"by ai-work-journal -->\n\n")
+                  f"by ai-work-journal -->\n{fallback_mark}\n")
         # write-then-rename: a crash mid-write never truncates a good report
         tmp = report_path.with_suffix(".md.tmp")
         tmp.write_text(header + out + "\n", encoding="utf-8")

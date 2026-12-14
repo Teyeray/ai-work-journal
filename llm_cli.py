@@ -113,7 +113,7 @@ def _run_pi(prompt: str, attachment: str, timeout: int) -> str:
 
 # ---------------------------------------------------------------- opencode backend
 
-_TEXT_TYPES = {"text", "output_text", "input_text"}
+_TEXT_TYPES = {"text", "output_text"}
 _TOOL_TYPES = {"tool", "tool_use", "tool-invocation", "tool-result", "tool_result"}
 
 
@@ -125,6 +125,9 @@ def _scan_events(obj, texts: list, tools: list, errors: list) -> None:
             _scan_events(x, texts, tools, errors)
         return
     if not isinstance(obj, dict):
+        return
+    role = obj.get("role")
+    if isinstance(role, str) and role.lower() in ("user", "system"):
         return
     t = obj.get("type")
     if isinstance(t, str):
@@ -263,8 +266,9 @@ def generate(prompt: str, attachment=None, timeout: int | None = None) -> str:
     """
     if os.environ.get("JOURNAL_DEMO") or os.environ.get("JOURNAL_LLM_DISABLE"):
         raise LlmCliError("report model calls are disabled for this run")
-    kind = backend()
-    tmo = min(int(timeout or load_report_config()["timeout"]), load_report_config()["timeout"])
+    cfg = load_report_config()
+    kind = cfg["backend"]
+    tmo = int(timeout) if timeout is not None else int(cfg["timeout"])
     if kind == "opencode":
         return _run_opencode(prompt, attachment, tmo)
     if kind == "pi":

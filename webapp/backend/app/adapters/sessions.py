@@ -16,10 +16,10 @@ import re
 import time
 from pathlib import Path
 
-import agent_sources
-
 from .. import config, db
 from ..timeutil import iso, now_utc, local_day_key, parse_ts
+
+import agent_sources
 
 
 def optional_sources_status() -> dict:
@@ -50,9 +50,11 @@ def scan_optional(days_back: int = 2) -> dict:
     for s in sessions:
         by_source.setdefault(s["agent"], []).append(s)
     total_new, affected = 0, set()
+    per_agent_new: dict[str, int] = {}
     with db.Tx():
         for agent, group in by_source.items():
             prefix = f"sessions:{agent}"
+            agent_new = 0
             for s in group:
                 native = s.get("native_id") or s["file"]
                 meta = {"cwd": s.get("cwd"), "session_id": native, "native_id": native,
@@ -67,7 +69,7 @@ def scan_optional(days_back: int = 2) -> dict:
                           (prefix, _sha(f"{prefix}|meta|{native}"), "session_meta",
                            iso(s["first"]), iso(now_utc()), local_day_key(s["first"]),
                            json.dumps(meta, ensure_ascii=False), iso(now_utc())))
-                total_new += r.rowcount
+                agent_new += r.rowcount
                 affected.add(local_day_key(s["first"]))
                 for turn in s.get("turns") or []:
                     ts = parse_ts(turn.get("t"))
@@ -85,10 +87,12 @@ def scan_optional(days_back: int = 2) -> dict:
                                            "typed": bool(turn.get("typed", False)),
                                            "file": s["file"]}, ensure_ascii=False),
                                iso(now_utc())))
-                    total_new += r.rowcount
+                    agent_new += r.rowcount
                     affected.add(local_day_key(ts))
-        for agent in by_source:
-            db.log_sync(f"sessions:{agent}", 0)
+            per_agent_new[agent] = agent_new
+            total_new += agent_new
+        for agent, count in per_agent_new.items():
+            db.log_sync(f"sessions:{agent}", count)
     for agent in by_source:
         _refresh_sessions(agent, [])
     return {"source": "sessions:optional", "new": total_new, "days": sorted(affected),

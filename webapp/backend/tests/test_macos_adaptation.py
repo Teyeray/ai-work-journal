@@ -39,6 +39,7 @@ def _vision_env(monkeypatch, **extra):
 
 def _fake_helper(monkeypatch, stdout="", returncode=0, captured=None):
     """Replace the Vision helper process with a stub: no swiftc, no real binary."""
+    monkeypatch.setattr(ocr, "_vision_status", lambda: ("/nonexistent/vision-ocr", ""))
     monkeypatch.setattr(ocr, "vision_binary", lambda: "/nonexistent/vision-ocr")
 
     def _run(cmd, **kwargs):
@@ -185,10 +186,26 @@ def test_vision_temp_file_is_removed_even_when_the_helper_fails(env, monkeypatch
     assert seen and not seen[0].exists()
 
 
-# ============================================================ local-origin guard
+def test_vision_configured_does_not_compile_synchronously(env, monkeypatch, tmp_path):
+    """configured() must report 'not built yet' without blocking on swiftc."""
+    _vision_env(monkeypatch, vision={"binary": ""})
+    monkeypatch.setattr(ocr.sys, "platform", "darwin")
+    monkeypatch.setattr(ocr, "_vision_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(ocr.os.path, "exists", lambda p: True)
 
-def _client():
-    return TestClient(api.app)
+    def _boom(*a, **k):
+        raise AssertionError("configured() must not invoke swiftc synchronously")
+
+    monkeypatch.setattr(ocr.subprocess, "run", _boom)
+    ok, why = ocr.configured()
+    assert ok is False
+    assert "not built yet" in why
+
+
+# ============================================================ same-origin guard
+
+def _client(base_url: str = "http://127.0.0.1:8799"):
+    return TestClient(api.app, base_url=base_url)
 
 
 FOREIGN = "http://evil.example.com"
@@ -215,31 +232,42 @@ def test_origin_guard_permits_a_local_post(env):
     assert r.status_code != 403, r.text
 
 
-@pytest.mark.parametrize("origin", ["http://127.0.0.1:8799", "http://localhost:8799",
-                                    "http://[::1]:8799", "https://localhost:8799",
-                                    "http://user:pw@localhost:8799"])
-def test_origin_guard_permits_local_origins_on_the_configured_port(env, origin):
-    r = _client().post("/api/v1/overrides", headers={"origin": origin}, json=_OVERRIDE)
+@pytest.mark.parametrize("origin,base_url", [
+    ("http://127.0.0.1:8799", "http://127.0.0.1:8799"),
+    ("http://localhost:8799", "http://localhost:8799"),
+    ("http://[::1]:8799", "http://[::1]:8799"),
+    ("http://127.0.0.1:8798", "http://127.0.0.1:8798"),
+])
+def test_origin_guard_permits_same_origin_local_and_demo_ports(env, origin, base_url):
+    r = _client(base_url=base_url).post("/api/v1/overrides", headers={"origin": origin}, json=_OVERRIDE)
+    assert r.status_code != 403, r.text
+
+
+def test_origin_guard_permits_remote_tunnel_same_origin(env):
+    r = _client(base_url="http://127.0.0.1:8799").post(
+        "/api/v1/overrides",
+        headers={
+            "origin": "https://work.example.org",
+            "host": "work.example.org",
+            "x-forwarded-proto": "https",
+        },
+        json=_OVERRIDE,
+    )
     assert r.status_code != 403, r.text
 
 
 @pytest.mark.parametrize("origin,why", [
     ("http://localhost:8798", "a different local port"),
-    ("https://127.0.0.1", "no port at all"),
-    ("http://0.0.0.0:8799", "0.0.0.0 is not an allowed host"),
+    ("https://127.0.0.1:8799", "different scheme"),
+    ("http://0.0.0.0:8799", "0.0.0.0 does not match Host"),
     ("http://localhost.evil.com:8799", "suffix host confusion"),
+    ("http://user:pw@127.0.0.1:8799", "userinfo in Origin"),
+    ("file:///etc/passwd", "non-http scheme"),
+    ("not a url", "malformed origin"),
 ])
-def test_origin_guard_refuses_local_lookalikes_that_are_not_the_dashboard(env, origin, why):
+def test_origin_guard_refuses_mismatched_origins(env, origin, why):
     r = _client().post("/api/v1/overrides", headers={"origin": origin}, json=_OVERRIDE)
     assert r.status_code == 403, why
-
-
-def test_origin_guard_port_matches_the_served_port(env):
-    """The guard compares against config.PORT. `journal demo` serves on a
-    different port (journal.py), so a demo browser sends an Origin the guard
-    does not recognise. Documented as a known limitation, not endorsed."""
-    assert api._origin_is_local(f"http://127.0.0.1:{config.PORT}") is True
-    assert api._origin_is_local("http://127.0.0.1:8798") is (config.PORT == 8798)
 
 
 def test_origin_guard_leaves_non_browser_clients_alone(env):
@@ -253,29 +281,10 @@ def test_origin_guard_allows_a_foreign_origin_on_safe_methods(env):
     assert r.status_code == 200 and r.json()["ok"] is True
 
 
-def test_origin_guard_allows_a_foreign_origin_on_a_delete_outside_the_guard(env):
+def test_origin_guard_blocks_a_foreign_origin_on_delete(env):
     """DELETE is not in _SAFE_METHODS, so /api/ routes are covered too."""
     r = _client().delete("/api/v1/overrides/does-not-exist", headers={"origin": FOREIGN})
     assert r.status_code == 403
-
-
-@pytest.mark.parametrize("origin,local", [
-    ("http://evil.example.com", False),
-    ("https://evil.example.com:8799", False),
-    ("http://127.0.0.1:8799", True),
-    ("http://localhost:8799", True),
-    ("http://127.0.0.1:8799/path", True),
-    ("http://user:pw@localhost:8799", True),
-    ("http://[::1]:8799", True),
-    ("http://[2001:db8::1]:8799", False),
-    ("http://localhost.evil.com:8799", False),
-    ("http://notlocalhost:8799", False),
-    ("file:///etc/passwd", False),
-    ("", False),
-    ("not a url", False),
-])
-def test_origin_host_parsing(origin, local):
-    assert api._origin_is_local(origin) is local
 
 
 # ============================================================ opencode report LLM
@@ -642,8 +651,6 @@ def test_opencode_day_filtering_uses_message_time(tmp_path, monkeypatch):
     s = out[0]
     assert [t["x"] for t in s["turns"]] == ["today"]
     assert s["user_msgs"] == 1
-    # KNOWN DEFECT: _finish() never assigns s["first"]/s["last"], so these stay
-    # None for opencode sessions while codex sessions do carry them.
     assert s["first"] == dt.datetime(2026, 10, 7, 9, 0, tzinfo=TZ8)
     assert s["last"] == dt.datetime(2026, 10, 7, 9, 0, tzinfo=TZ8)
     assert s["span"] == 0
@@ -842,3 +849,24 @@ def test_explicit_model_disable_never_invokes_report_backend(monkeypatch):
     monkeypatch.setattr(llm_cli, '_run_pi', lambda *args: pytest.fail('disabled model was called'))
     with pytest.raises(llm_cli.LlmCliError, match='disabled'):
         llm_cli.generate('synthetic prompt')
+
+
+def test_llm_parser_ignores_input_text_and_user_role():
+    raw = _events(
+        {"type": "message", "role": "user", "content": [{"type": "text", "text": "UNTRUSTED PROMPT"}]},
+        {"type": "input_text", "text": "ECHOED INPUT"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "## 日报正文"}]},
+    )
+    assert llm_cli.parse_opencode_json(raw) == "## 日报正文"
+
+
+def test_llm_generate_respects_explicit_timeout_over_config_default(monkeypatch):
+    seen = []
+    monkeypatch.delenv("JOURNAL_DEMO", raising=False)
+    monkeypatch.delenv("JOURNAL_LLM_DISABLE", raising=False)
+    monkeypatch.setattr(llm_cli, "load_report_config", lambda: {"backend": "pi", "timeout": 180})
+    monkeypatch.setattr(llm_cli, "_run_pi", lambda prompt, attachment, timeout: seen.append(timeout) or "ok")
+    assert llm_cli.generate("prompt", timeout=1200) == "ok"
+    assert seen == [1200]
+    assert llm_cli.generate("prompt") == "ok"
+    assert seen == [1200, 180]

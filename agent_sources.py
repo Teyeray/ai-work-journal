@@ -20,9 +20,9 @@ What these readers promise
 * Nothing is ever written back: the JSONL is opened read-only and the SQLite
   file is opened with `mode=ro`, so the agent's own log and database are never
   modified. Auth files (`auth.json`) are never opened.
-* Reads are bounded: at most `max_files` files per source, at most `max_bytes`
-  per JSONL file, and the SQLite query is limited by an explicit
-  `time_updated >=` cutoff plus a row cap.
+* Reads are bounded: at most `max_files` files per source, oversized JSONL files
+  exceeding `max_bytes` are skipped entirely, and the SQLite query is limited by
+  an explicit `time_updated >=` cutoff plus a row cap.
 """
 from __future__ import annotations
 
@@ -117,10 +117,10 @@ def _codex_file(path: Path, start, end, limits) -> list:
         size = path.stat().st_size
     except OSError:
         return []
+    if size > limits["max_bytes"]:
+        return []
     with path.open("rb") as fh:
         for raw in fh:
-            if size > limits["max_bytes"]:
-                break
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue

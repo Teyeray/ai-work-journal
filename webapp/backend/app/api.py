@@ -27,24 +27,43 @@ async def _lang(request: Request, call_next):
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
-def _origin_is_local(origin: str) -> bool:
+def _norm_netloc(scheme: str, netloc: str) -> str:
+    host = netloc.strip().lower()
+    if scheme == "http" and host.endswith(":80"):
+        return host[:-3]
+    if scheme == "https" and host.endswith(":443"):
+        return host[:-4]
+    return host
+
+
+def _origin_matches_request(origin: str, request: Request) -> bool:
     from urllib.parse import urlsplit
     try:
         parsed = urlsplit(origin)
-        return parsed.scheme in {"http", "https"} and parsed.hostname in {"127.0.0.1", "localhost", "::1"} and parsed.port == config.PORT
     except ValueError:
         return False
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    req_scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+    req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+    if not req_host:
+        return False
+    return parsed.scheme.lower() == req_scheme and _norm_netloc(parsed.scheme.lower(), parsed.netloc) == _norm_netloc(req_scheme, req_host)
 
 
 @app.middleware("http")
-async def _local_origin_guard(request: Request, call_next):
+async def _same_origin_guard(request: Request, call_next):
     """Any web page can make a browser send a state-changing request to
-    127.0.0.1. Refuse those: mutating API calls must come from the dashboard
-    itself. A request without an Origin (curl, the CLI, the scheduler) is not
-    a browser and is left alone."""
+    the dashboard. Refuse cross-origin mutations while allowing same-origin
+    requests (including remote tunnel hosts and non-default ports like demo).
+    A request without an Origin (curl, CLI, scheduler) is left alone."""
     origin = request.headers.get("origin")
     if origin and request.method not in _SAFE_METHODS and request.url.path.startswith("/api/"):
-        if not _origin_is_local(origin):
+        if not _origin_matches_request(origin, request):
             return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
     return await call_next(request)
 
@@ -99,6 +118,7 @@ def _llm_on_startup():
     llm_classify.start_background(on_done=_relabel_done)
     # keep the dashboard (and 问 AI) current without pressing 同步数据
     threading.Thread(target=_autosync_loop, name="autosync", daemon=True).start()
+    ocr.start_vision_build_background()
     capture.start()   # built-in screen sampler, if enabled in webapp/config.json
 
 

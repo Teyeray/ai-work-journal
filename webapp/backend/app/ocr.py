@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -96,27 +97,69 @@ def _prebuilt_vision() -> str | None:
     return b if b and os.path.isfile(b) and os.access(b, os.X_OK) else None
 
 
-def vision_binary() -> str:
-    """Path to the local Vision helper, compiling the bundled Swift source into
-    the external cache dir on first use. Raises OcrError when unavailable."""
+_VISION_BUILD_LOCK = threading.Lock()
+_VISION_BUILD_STARTED = False
+
+
+def _vision_status() -> tuple[str | None, str]:
+    """Check whether the Vision helper is ready without triggering a compile.
+
+    Returns (binary_path, error_or_reason). When binary_path is None,
+    error_or_reason explains why (including 'not built yet').
+    """
     pre = _prebuilt_vision()
     if pre:
-        return pre
+        return pre, ""
     if sys.platform != "darwin":
-        raise OcrError("ocr.engine=vision needs macOS (Apple Vision); "
-                       "use openai/http/screenpipe on this platform")
+        return None, ("ocr.engine=vision needs macOS (Apple Vision); "
+                      "use openai/http/screenpipe on this platform")
     swiftc = config.osutil.which("swiftc") or "/usr/bin/swiftc"
     if not os.path.exists(swiftc):
-        raise OcrError("no swiftc found; install the Xcode Command Line Tools "
-                       "or set ocr.vision.binary to a prebuilt helper")
-    out_dir = _vision_cache_dir()
-    out = out_dir / "vision-ocr"
+        return None, ("no swiftc found; install the Xcode Command Line Tools "
+                      "or set ocr.vision.binary to a prebuilt helper")
+    out = _vision_cache_dir() / "vision-ocr"
     try:
         newest_src = SWIFT_SOURCE.stat().st_mtime
     except OSError:
-        raise OcrError("bundled vision_ocr.swift is missing") from None
+        return None, "bundled vision_ocr.swift is missing"
     if out.is_file() and os.access(out, os.X_OK) and out.stat().st_mtime >= newest_src:
-        return str(out)
+        return str(out), ""
+    return None, "Vision helper not built yet"
+
+
+def start_vision_build_background() -> None:
+    """Compile the Vision helper in a background daemon thread if needed."""
+    global _VISION_BUILD_STARTED
+    if engine() != "vision":
+        return
+    exe, why = _vision_status()
+    if exe or why != "Vision helper not built yet":
+        return
+    with _VISION_BUILD_LOCK:
+        if _VISION_BUILD_STARTED:
+            return
+        _VISION_BUILD_STARTED = True
+
+    def _run():
+        try:
+            vision_binary()
+        except OcrError:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="vision-ocr-build").start()
+
+
+def vision_binary() -> str:
+    """Path to the local Vision helper, compiling the bundled Swift source into
+    the external cache dir on first use. Raises OcrError when unavailable."""
+    exe, why = _vision_status()
+    if exe:
+        return exe
+    if why != "Vision helper not built yet":
+        raise OcrError(why)
+    swiftc = config.osutil.which("swiftc") or "/usr/bin/swiftc"
+    out_dir = _vision_cache_dir()
+    out = out_dir / "vision-ocr"
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".building")
     try:
@@ -184,11 +227,8 @@ def configured() -> tuple[bool, str]:
     if e == "http":
         return (True, "") if config.OCR.get("http", {}).get("url") else (False, tr("ocr.http.url 未设置", "ocr.http.url is not set"))
     if e == "vision":
-        try:
-            vision_binary()
-            return True, ""
-        except OcrError as ex:
-            return False, str(ex)
+        exe, why = _vision_status()
+        return (True, "") if exe else (False, why)
     return e in ("screenpipe", "none"), ""
 
 
@@ -261,13 +301,11 @@ def _http(image: bytes, mime: str) -> str:
 def recognize(image: bytes, mime: str = "image/jpeg") -> dict:
     """{text, engine, ms}. Raises OcrError when the engine fails or cannot read images."""
     e = engine()
-    ok, why = configured()
     if e in LOCAL_ENGINES:
-        if not ok:
-            raise OcrError(why)
         t0 = time.monotonic()
         return {"text": _vision(image, mime), "engine": e,
                 "ms": int((time.monotonic() - t0) * 1000)}
+    ok, why = configured()
     if e not in API_ENGINES:
         raise OcrError(f"OCR engine '{e}' does not read images "
                        "(set ocr.engine to openai, http or vision)")
@@ -290,11 +328,10 @@ def describe() -> dict:
         out["url"] = config.OCR.get("http", {}).get("url")
     elif e == "vision":
         v = vision_cfg()
+        exe, vwhy = _vision_status()
         out.update(local=True, platform=sys.platform, languages=v.get("languages")
-                   or ["zh-Hans", "zh-Hant", "en-US"], timeout=v.get("timeout", 30))
-        try:
-            out["binary"] = vision_binary()
-        except OcrError as ex:
-            out["binary"] = None
-            out["problem"] = str(ex)
+                   or ["zh-Hans", "zh-Hant", "en-US"], timeout=v.get("timeout", 30),
+                   binary=exe)
+        if vwhy:
+            out["problem"] = vwhy
     return out
