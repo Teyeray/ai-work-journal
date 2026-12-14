@@ -298,10 +298,7 @@ def cmd_status(args):
 
 def cmd_push(args):
     """Run local ingest then push incremental changes to the configured workstation."""
-    py = _venv_py()
-    if not py:
-        print("web venv not found; run: python -m venv webapp/.venv && webapp/.venv/bin/pip install -r webapp/requirements.txt")
-        return 1
+    py = _web_python()
     code = (
         "import json, sys; sys.path.insert(0, 'webapp/backend'); "
         "from app import ingest, sync_client; "
