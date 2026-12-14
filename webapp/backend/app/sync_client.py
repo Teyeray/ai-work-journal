@@ -87,7 +87,8 @@ def bootstrap_outbox_if_needed(days_back: int = 30) -> int:
 
 
 def _http_post(url: str, body: bytes, headers: dict, timeout: float) -> tuple[int, dict]:
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    hdrs = {"User-Agent": "ai-work-journal-sync/1.0", **headers}
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
