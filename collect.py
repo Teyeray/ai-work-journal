@@ -594,6 +594,9 @@ def collect_screenpipe(start, end):
         token = Path(tok_file).read_text(encoding="utf-8").strip()
         headers["Authorization"] = f"Bearer {token}"
     except Exception:
+        if builtin:
+            return _summarize_screen(out, [{"content": {"timestamp": ts, "device_name": dev, "text": t}}
+                                           for ts, dev, t in builtin], len(builtin))
         return {"error": "no screenpipe token", **out}
     base = CFG["sp_url"].rstrip("/")
     limit = 500
@@ -613,6 +616,8 @@ def collect_screenpipe(start, end):
             d = http_json(f"{base}/search{q}", headers=headers, timeout=20)
         except Exception as e:
             if not items:
+                if builtin:
+                    break
                 return {"error": f"screenpipe: {e}", **out}
             break
         page = d.get("data") or []
@@ -791,6 +796,99 @@ def write_digest(d, data):
     return "\n".join(lines) + "\n"
 
 
+def _merge_remote_from_db(start, end, data):
+    """将同步入库的远端主机事件（git commits 与 agent sessions）合并进日报数据。"""
+    import sqlite3
+    web = osutil.load_config(BASE / "webapp", "config.json")
+    path = Path(os.environ.get("JOURNAL_WEB_DB") or web.get("db_path") or DATA / "webapp.db")
+    if not path.exists():
+        return
+    s_utc = start.astimezone(dt.timezone.utc).isoformat()
+    e_utc = end.astimezone(dt.timezone.utc).isoformat()
+    try:
+        con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
+        con.row_factory = sqlite3.Row
+        cols = {r[1] for r in con.execute("PRAGMA table_info(source_events)")}
+        if "device_id" not in cols:
+            con.close()
+            return
+        # 1. 远端 git commits（按 sha 去重）
+        seen_shas = {c.get("sha") for repo in data.get("git", []) for c in repo.get("commits", []) if c.get("sha")}
+        by_repo = {r["repo"]: r for r in data.get("git", [])}
+        for row in con.execute(
+            "SELECT occurred_at, payload FROM source_events "
+            "WHERE device_id <> 'local' AND event_type='git_commit' AND occurred_at >= ? AND occurred_at < ?",
+            (s_utc, e_utc),
+        ):
+            p = json.loads(row["payload"])
+            sha = p.get("sha")
+            if sha and sha in seen_shas:
+                continue
+            if sha:
+                seen_shas.add(sha)
+            rname = p.get("repo") or "remote"
+            entry = by_repo.get(rname)
+            if not entry:
+                entry = {"repo": rname, "path": p.get("path") or rname, "commits": []}
+                by_repo[rname] = entry
+                data["git"].append(entry)
+            ts = parse_ts(row["occurred_at"])
+            entry["commits"].append({
+                "sha": sha or "",
+                "time": f"{ts.astimezone(LOCAL_TZ):%H:%M}" if ts else "",
+                "subject": p.get("subject") or "",
+                "author": p.get("author") or "",
+            })
+        # 2. 远端 agent sessions
+        for srow in con.execute(
+            "SELECT id, source, external_id, cwd, start_at, end_at, device_id FROM agent_sessions "
+            "WHERE device_id <> 'local' AND start_at < ? AND COALESCE(end_at, start_at) >= ?",
+            (e_utc, s_utc),
+        ):
+            evs = con.execute(
+                "SELECT e.event_type, e.occurred_at, e.payload FROM session_event_links l "
+                "JOIN source_events e ON e.id = l.event_id WHERE l.session_id=? "
+                "AND e.occurred_at >= ? AND e.occurred_at < ? ORDER BY l.ordinal",
+                (srow["id"], s_utc, e_utc),
+            ).fetchall()
+            if not evs:
+                continue
+            turns, user_msgs, asst_msgs = [], 0, 0
+            task = None
+            for ev in evs:
+                p = json.loads(ev["payload"])
+                txt = (p.get("text") or "").strip()
+                if ev["event_type"] == "msg_user":
+                    user_msgs += 1
+                    if txt and task is None:
+                        task = txt[:160]
+                    if txt:
+                        turns.append({"t": ev["occurred_at"], "role": "user", "x": txt[:1000]})
+                elif ev["event_type"] == "msg_assistant":
+                    asst_msgs += 1
+                    if txt:
+                        turns.append({"t": ev["occurred_at"], "role": "assistant", "x": txt[:1000]})
+            t0 = parse_ts(evs[0]["occurred_at"])
+            t1 = parse_ts(evs[-1]["occurred_at"])
+            data["agent_sessions"].append({
+                "agent": f"{srow['source']}@{srow['device_id']}",
+                "file": srow["external_id"],
+                "cwd": srow["cwd"] or "",
+                "task": task or "(remote session)",
+                "user_msgs": user_msgs,
+                "assistant_msgs": asst_msgs,
+                "tools": {},
+                "files": [],
+                "turns": turns,
+                "first": t0,
+                "last": t1,
+                "span": round((t1 - t0).total_seconds()) if t0 and t1 else 0,
+            })
+        con.close()
+    except sqlite3.Error:
+        return
+
+
 def main():
     d = parse_date(sys.argv[1] if len(sys.argv) > 1 else None)
     start, end = bounds(d)
@@ -805,6 +903,7 @@ def main():
         "screenpipe": collect_screenpipe(start, end),
         "feishu": collect_feishu.collect(start, end),
     }
+    _merge_remote_from_db(start, end, data)
     (DATA / f"{d.isoformat()}.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
     digest = write_digest(d, data)

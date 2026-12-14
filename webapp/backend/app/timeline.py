@@ -18,28 +18,41 @@ from .timeutil import day_bounds, local_day_key, parse_ts, tz
 MERGE_GAP = dt.timedelta(seconds=90)
 ACTIVITY_BY_APP = {
     "com.mitchellh.ghostty": "terminal",
+    "ghostty": "terminal",
+    "iterm2": "terminal",
+    "terminal": "terminal",
     "org.gnome.ptyxis": "terminal",
     "jetbrains-pycharm": "coding",
+    "pycharm": "coding",
     "code": "coding",
+    "visual studio code": "coding",
+    "cursor": "coding",
+    "antigravity": "coding",
     "zotero": "reading",
     "google-chrome": "browser",
+    "google chrome": "browser",
     "firefox": "browser",
+    "safari": "browser",
     "org.gnome.texteditor": "writing",
+    "obsidian": "writing",
     "org.gnome.nautilus": "files",
+    "finder": "files",
     "warp-taskbar": "system",
     "slack": "communication",
     "lark": "communication",
     "feishu": "communication",
+    "wechat": "communication",
+    "微信": "communication",
 }
 
 
 def _event_rows(day_key: str):
-    """AW events overlapping the local day (including ones started the day before)."""
+    """AW events overlapping the local day (including ones started earlier)."""
     start, end = day_bounds(day_key)
-    rows = db.q("SELECT id, event_type, occurred_at, payload FROM source_events "
+    rows = db.q("SELECT id, event_type, occurred_at, payload, device_id FROM source_events "
                 "WHERE event_type IN ('aw_window','aw_afk') "
                 "AND occurred_at < ? AND occurred_at > ?",
-                (end.isoformat(), (start - dt.timedelta(hours=24)).isoformat()))
+                (end.isoformat(), (start - dt.timedelta(hours=48)).isoformat()))
     out = []
     for r in rows:
         p = json.loads(r["payload"])
@@ -50,7 +63,45 @@ def _event_rows(day_key: str):
         if ts >= end or ts + dt.timedelta(seconds=dur) <= start:
             continue  # no overlap with this day
         out.append({"id": r["id"], "type": r["event_type"], "ts": ts,
-                    "dur": dur, "data": p.get("data") or {}})
+                    "dur": dur, "data": p.get("data") or {},
+                    "bucket": p.get("bucket") or "",
+                    "device_id": r["device_id"] or "local"})
+    return out
+
+
+def _host_key(e: dict) -> tuple[str, str]:
+    dev = e.get("device_id") or "local"
+    bucket = e.get("bucket") or ""
+    for prefix in ("aw-watcher-window_", "aw-watcher-afk_"):
+        if bucket.startswith(prefix):
+            return dev, bucket[len(prefix):]
+    return dev, dev
+
+
+def _resolve_overlaps(segs: list[dict]) -> list[dict]:
+    """Slice overlapping multi-host foreground segments deterministically so every
+    instant belongs to at most one foreground window (later start takes focus)."""
+    if len(segs) <= 1:
+        return segs
+    ordered = sorted(segs, key=lambda x: (x["start"], x.get("device_id", ""), x["app"], x["title"], x["end"]))
+    out: list[dict] = []
+    for s in ordered:
+        s0, s1 = s["start"], s["end"]
+        if s1 <= s0:
+            continue
+        next_out: list[dict] = []
+        for p in out:
+            p0, p1 = p["start"], p["end"]
+            if p1 <= s0 or p0 >= s1:
+                next_out.append(p)
+                continue
+            if p0 < s0:
+                next_out.append({**p, "end": s0})
+            if p1 > s1:
+                next_out.append({**p, "start": s1})
+        next_out.append(s)
+        out = next_out
+    out.sort(key=lambda x: (x["start"], x["end"]))
     return out
 
 
@@ -101,29 +152,47 @@ def _activity_type(app: str, title: str) -> str:
 
 
 def _active_segments(day_key: str):
-    """Window events clipped to (day minus afk) → [(start,end,app,title)].
+    """Window events clipped to (day minus per-host afk) → [(start,end,app,title)].
     Also returns away intervals and the window-event observed span."""
     start, end = day_bounds(day_key)
     evs = _event_rows(day_key)
-    afk_union = _union([(e["ts"], e["ts"] + dt.timedelta(seconds=e["dur"]))
-                        for e in evs if e["type"] == "aw_afk"
-                        and (e["data"].get("status") == "afk")])
-    # short idle stretches are reading / watching an agent, not leaving the desk
-    afk = [iv for iv in (_clip(x, start, end) for x in afk_union
-                         if (x[1] - x[0]).total_seconds() >= config.AFK_MIN_SEC) if iv]
-    segs = []
+    by_host: dict[tuple[str, str], list[dict]] = {}
     for e in evs:
-        if e["type"] != "aw_window":
-            continue
-        iv = _clip((e["ts"], e["ts"] + dt.timedelta(seconds=e["dur"])), start, end)
-        if not iv:
-            continue
-        kept = _subtract([iv], afk)
-        for s, t in kept:
-            app = (e["data"].get("app") or "").strip()
-            title = (e["data"].get("title") or "").strip()
-            segs.append({"start": s, "end": t, "app": app, "title": title})
-    segs.sort(key=lambda x: x["start"])
+        by_host.setdefault(_host_key(e), []).append(e)
+
+    segs = []
+    all_host_afk = []
+    all_host_not_afk = []
+    for _hk, host_evs in by_host.items():
+        # 按设备独立合并并过滤 AFK 阈值，避免不同主机的短 AFK 拼接或跨主机误杀
+        host_afk_union = _union([(e["ts"], e["ts"] + dt.timedelta(seconds=e["dur"]))
+                                 for e in host_evs if e["type"] == "aw_afk"
+                                 and (e["data"].get("status") == "afk")])
+        host_afk = [iv for iv in (_clip(x, start, end) for x in host_afk_union
+                                  if (x[1] - x[0]).total_seconds() >= config.AFK_MIN_SEC) if iv]
+        all_host_afk.extend(host_afk)
+        for e in host_evs:
+            if e["type"] == "aw_afk" and e["data"].get("status") == "not-afk":
+                iv = _clip((e["ts"], e["ts"] + dt.timedelta(seconds=e["dur"])), start, end)
+                if iv:
+                    all_host_not_afk.append(iv)
+        for e in host_evs:
+            if e["type"] != "aw_window":
+                continue
+            iv = _clip((e["ts"], e["ts"] + dt.timedelta(seconds=e["dur"])), start, end)
+            if not iv:
+                continue
+            kept = _subtract([iv], host_afk)
+            for s, t in kept:
+                app = (e["data"].get("app") or "").strip()
+                title = (e["data"].get("title") or "").strip()
+                segs.append({"start": s, "end": t, "app": app, "title": title,
+                             "device_id": e.get("device_id") or "local"})
+
+    segs = _resolve_overlaps(segs)
+    active_union = _union([(s["start"], s["end"]) for s in segs] + all_host_not_afk)
+    afk = _subtract(_union(all_host_afk), active_union)
+
     # observed span: first..last window event touching the day
     win = [e for e in evs if e["type"] == "aw_window"]
     obs = None
@@ -150,7 +219,7 @@ def _merge_blocks(segs):
                 and blocks[-1]["activity"] == s["activity"]
                 and s["start"] - blocks[-1]["end"] <= MERGE_GAP):
             b = blocks[-1]
-            b["end"] = s["end"]
+            b["end"] = max(b["end"], s["end"])
             b["n_ev"] += 1
             b["segs"].append(s)
             if s["title"]:

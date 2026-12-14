@@ -45,9 +45,11 @@ def _parent_external_id(ext: str):
 
 
 def summarize(r) -> dict:
-    """r: agent_sessions row. Memoised on (id, end_at, link count)."""
+    """r: agent_sessions row. Memoised on durable rev, status, cwd, rules and link count."""
     n_links = db.q1("SELECT COUNT(*) AS n FROM session_event_links WHERE session_id=?", (r["id"],))["n"]
-    key = (r["id"], r["end_at"], n_links)
+    dev = r["device_id"] if "device_id" in r.keys() else "local"
+    rev = r["rev"] if "rev" in r.keys() else 1
+    key = (r["id"], r["end_at"], r["status"], r["cwd"], rev, n_links, projects.rules_version())
     if _CACHE.get(r["id"], (None,))[0] == key:
         return _CACHE[r["id"]][1]
     evs = db.q("SELECT e.event_type, e.occurred_at, e.payload FROM session_event_links l "
@@ -88,7 +90,7 @@ def summarize(r) -> dict:
     exec_sec = _exec(sorted(ts))
     label, why = projects.explain_path(r["cwd"])
     out = {
-        "id": r["id"], "agent": r["source"], "cwd": r["cwd"], "project": label, "project_reason": why,
+        "id": r["id"], "agent": r["source"], "device_id": dev, "cwd": r["cwd"], "project": label, "project_reason": why,
         "start_at": _local(r["start_at"]), "end_at": _local(r["end_at"]), "status": r["status"],
         "title": ((title or _readable(first_any or "")).replace("\n", " ")[:140]) or None,
         "subagent": sub, "parent_external_id": _parent_external_id(r["external_id"]) if sub else None,
@@ -148,12 +150,13 @@ def list_sessions(start=None, end=None, agent=None, project=None, query=None,
     rows = [summarize(r) for r in db.q(sql, args)]
     if project:
         rows = [r for r in rows if r["project"] == project]
-    by_ext = {r["external_id"]: r["id"] for r in db.q("SELECT id, external_id FROM agent_sessions")}
-    by_native = {(r["agent"], r.get("native_id")): r["id"] for r in rows if r.get("native_id")}
+    by_ext = {(r["device_id"], r["external_id"]): r["id"] for r in db.q("SELECT id, device_id, external_id FROM agent_sessions")}
+    by_native = {(r.get("device_id", "local"), r["agent"], r.get("native_id")): r["id"] for r in rows if r.get("native_id")}
     kids = {}
     for r in rows:
         if r["subagent"]:
-            r["parent_id"] = by_native.get((r["agent"], r.get("native_parent_id"))) if r.get("native_parent_id") else by_ext.get(r["parent_external_id"])
+            dev = r.get("device_id", "local")
+            r["parent_id"] = by_native.get((dev, r["agent"], r.get("native_parent_id"))) if r.get("native_parent_id") else by_ext.get((dev, r["parent_external_id"]))
             kids.setdefault(r["parent_id"], []).append(r["id"])
     for r in rows:
         r["children"] = kids.get(r["id"], [])

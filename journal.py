@@ -296,11 +296,27 @@ def cmd_status(args):
     return 0
 
 
+def cmd_push(args):
+    """Run local ingest then push incremental changes to the configured workstation."""
+    py = _venv_py()
+    if not py:
+        print("web venv not found; run: python -m venv webapp/.venv && webapp/.venv/bin/pip install -r webapp/requirements.txt")
+        return 1
+    code = (
+        "import json, sys; sys.path.insert(0, 'webapp/backend'); "
+        "from app import ingest, sync_client; "
+        "r = ingest.run_all(); p = sync_client.push_pending(); "
+        "print(json.dumps({'ingest': {'total_new': r['total_new'], 'affected_days': r['affected_days']}, 'push': p}, ensure_ascii=False))"
+    )
+    return subprocess.run([py, "-c", code], cwd=str(BASE)).returncode
+
+
 COMMANDS = {
     "collect": lambda a: _py("collect.py", a), "daily": lambda a: _py("daily.py", a),
     "weekly": lambda a: _py("weekly.py", a), "analyze": lambda a: _py("analyze.py", a),
     "feishu": lambda a: _py("feishu.py", a), "dashboard": cmd_dashboard, "web": cmd_web, "demo": cmd_demo,
     "install": cmd_install, "schedule": cmd_schedule, "doctor": cmd_doctor, "status": cmd_status,
+    "push": cmd_push,
 }
 
 

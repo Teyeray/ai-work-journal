@@ -20,6 +20,7 @@ import os
 import threading
 import time
 import urllib.request
+import uuid
 
 from .i18n import tr
 from . import config, db, ocr
@@ -108,7 +109,8 @@ def capture_once() -> dict:
             continue
         _S["sig"][mon] = sig
         ts = now_utc()
-        rel = f"{ts:%Y-%m-%d}/{ts:%H%M%S}_m{mon}.jpg"
+        capture_id = uuid.uuid4().hex[:16]
+        rel = f"{ts:%Y-%m-%d}/{ts:%H%M%S}_m{mon}_{capture_id[:6]}.jpg"
         path = config.CAPTURE_DIR / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(jpg)
@@ -119,8 +121,9 @@ def capture_once() -> dict:
                 text, eng, ms = r["text"], r["engine"], r["ms"]
             except ocr.OcrError as e:
                 err = str(e)[:300]
-        db.ex("INSERT INTO screen_captures (captured_at, monitor, app, window, image, text, engine, ocr_ms, error) "
-              "VALUES (?,?,?,?,?,?,?,?,?)", (iso(ts), mon, app or None, title or None, rel, text, eng, ms, err))
+        db.ex("INSERT INTO screen_captures (captured_at, monitor, app, window, image, text, engine, ocr_ms, error, device_id, capture_id) "
+              "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+              (iso(ts), mon, app or None, title or None, rel, text, eng, ms, err, "local", capture_id))
         kept += 1
         _S["last_error"] = err
     _S["captured"] += kept

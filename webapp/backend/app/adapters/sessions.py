@@ -447,17 +447,17 @@ def scan(source: str) -> dict:
             row = db.q1("SELECT status FROM agent_sessions WHERE source=? AND external_id=?", (source, f))
             if row and row["status"] != "running":
                 changed.add(f)
-        # Only running projections need expiry checks; no historical payload walk.
-        for row in db.q("SELECT external_id FROM agent_sessions WHERE source=? AND status='running'", (source,)):
+        # Only running projections need expiry checks; scope to local device so remote sessions are not clobbered.
+        for row in db.q("SELECT external_id FROM agent_sessions WHERE source=? AND status='running' AND device_id='local'", (source,)):
             if row["external_id"] not in running_sessions:
                 changed.add(row["external_id"])
         marker = prefix + ":projection-v2"
         if not db.get_meta(marker):
             # Existing projections/IDs are authoritative during a legacy warmup.
             # Only repair files that have events but no projection at all.
-            if not db.q1("SELECT id FROM agent_sessions WHERE source=? LIMIT 1", (source,)):
+            if not db.q1("SELECT id FROM agent_sessions WHERE source=? AND device_id='local' LIMIT 1", (source,)):
                 changed.update(r["file"] for r in db.q(
-                    "SELECT DISTINCT json_extract(payload,'$.file') AS file FROM source_events WHERE source_key=?", (prefix,)))
+                    "SELECT DISTINCT json_extract(payload,'$.file') AS file FROM source_events WHERE source_key=? AND device_id='local'", (prefix,)))
             db.set_meta(marker, "1")
         _refresh_sessions(source, running_sessions, changed)
         db.log_sync(prefix, total_new)
@@ -465,23 +465,27 @@ def scan(source: str) -> dict:
             "session_keys": [(source, f) for f in changed]}
 
 
-def _refresh_sessions(source: str, running_files: list, changed=None):
-    """(Re)build agent_sessions rows from stored events of this source."""
+def _refresh_sessions(source: str, running_files: list, changed=None, device_id: str = "local", last_seen_at: str | None = None):
+    """(Re)build agent_sessions rows from stored events of this source and device."""
     prefix = f"sessions:{source}"
     if changed is None:
         changed = {r["file"] for r in db.q(
-            "SELECT DISTINCT json_extract(payload,'$.file') AS file FROM source_events WHERE source_key=?",
-            (prefix,))}
+            "SELECT DISTINCT json_extract(payload,'$.file') AS file FROM source_events WHERE source_key=? AND device_id=?",
+            (prefix, device_id))}
     if not changed:
         return
     rows = []
     for f in changed:
         events = db.q("SELECT id, event_type, occurred_at, payload FROM source_events "
-                      "WHERE source_key=? AND json_extract(payload,'$.file')=? ORDER BY occurred_at,id",
-                      (prefix, f))
+                      "WHERE source_key=? AND device_id=? AND json_extract(payload,'$.file')=? "
+                      "ORDER BY occurred_at, COALESCE(origin_seq, id), id",
+                      (prefix, device_id, f))
         if not events:
-            db.ex("DELETE FROM session_event_links WHERE session_id IN (SELECT id FROM agent_sessions WHERE source=? AND external_id=?)", (source, f))
-            db.ex("DELETE FROM agent_sessions WHERE source=? AND external_id=?", (source, f))
+            db.ex("DELETE FROM session_event_links WHERE session_id IN "
+                  "(SELECT id FROM agent_sessions WHERE source=? AND external_id=? AND device_id=?)",
+                  (source, f, device_id))
+            db.ex("DELETE FROM agent_sessions WHERE source=? AND external_id=? AND device_id=?",
+                  (source, f, device_id))
         rows.extend(events)
     by_file = {}
     for r in rows:
@@ -498,19 +502,19 @@ def _refresh_sessions(source: str, running_files: list, changed=None):
         first, last = evs[0][2], evs[-1][2]
         status = "running" if f in running_files else "ended"
         cwd = s["cwd"]
-        if not cwd:
+        if not cwd and device_id == "local":
             root = config.PI_SESSIONS_DIR if source == "pi" else config.CLAUDE_SESSIONS_DIR
             cwd = _cwd_from_dir(_session_dir(f, root))
-        existing = db.q1("SELECT id, status, cwd, start_at, end_at FROM agent_sessions WHERE source=? AND external_id=?",
+        existing = db.q1("SELECT id, status, cwd, start_at, end_at, device_id FROM agent_sessions WHERE source=? AND external_id=?",
                          (source, f))
         if existing:
-            if (existing["cwd"], existing["start_at"], existing["end_at"], existing["status"]) != (cwd, first, last, status):
-                db.ex("UPDATE agent_sessions SET cwd=?, start_at=?, end_at=?, status=? WHERE id=?",
-                      (cwd, first, last, status, existing["id"]))
+            db.ex("UPDATE agent_sessions SET cwd=?, start_at=?, end_at=?, status=?, device_id=?, "
+                  "last_seen_at=COALESCE(?, last_seen_at), rev=rev+1 WHERE id=?",
+                  (cwd, first, last, status, device_id, last_seen_at, existing["id"]))
             sid = existing["id"]
         else:
-            db.ex("INSERT INTO agent_sessions(source,external_id,cwd,start_at,end_at,status) "
-                  "VALUES(?,?,?,?,?,?)", (source, f, cwd, first, last, status))
+            db.ex("INSERT INTO agent_sessions(source,external_id,cwd,start_at,end_at,status,device_id,last_seen_at,rev) "
+                  "VALUES(?,?,?,?,?,?,?,?,1)", (source, f, cwd, first, last, status, device_id, last_seen_at))
             sid = db.q1("SELECT id FROM agent_sessions WHERE source=? AND external_id=?",
                         (source, f))["id"]
         # link events to session (idempotent)

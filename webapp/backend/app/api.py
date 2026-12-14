@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import analytics, auth, capture, chat, config, dida, i18n, ocr, reports, db, ingest, llm_classify, timeline, projects, reviews
+from . import analytics, auth, capture, chat, config, dida, i18n, ocr, reports, db, ingest, llm_classify, timeline, projects, reviews, sync_api, sync_client
 from .adapters import sessions as sessions_mod
 from .i18n import label, tr
 from .timeutil import day_bounds, local_day_key, now_utc, parse_ts, tz
@@ -21,9 +21,11 @@ app = FastAPI(title="ai-work-journal dashboard", docs_url=None, redoc_url=None)
 @app.middleware("http")
 async def _auth(request: Request, call_next):
     """A password in front of everything once one is set (see app/auth.py);
-    direct requests on this machine stay open."""
+    direct requests on this machine stay open. Device sync push routes enforce
+    their own mandatory device-token authentication."""
     path = request.url.path
-    if path in ("/login", "/logout") or not auth.enabled() or auth.is_local(request) \
+    if path in ("/login", "/logout", "/api/v1/sync/push", "/api/v1/sync/capture-image") \
+            or not auth.enabled() or auth.is_local(request) \
             or auth.valid(request.cookies.get(auth.COOKIE)):
         return await call_next(request)
     if path.startswith("/api/"):
@@ -150,6 +152,7 @@ AUTOSYNC_SEC = 300
 def _autosync_loop():
     import os
     import time
+    last_cleanup = 0.0
     while True:
         time.sleep(AUTOSYNC_SEC)
         if os.environ.get("JOURNAL_AUTOSYNC") == "0":
@@ -158,6 +161,17 @@ def _autosync_loop():
             sync_all()
         except Exception:
             pass   # a source being down must not kill the loop; next round retries
+        try:
+            if config.SYNC.get("push_url"):
+                sync_client.push_pending()
+        except Exception:
+            pass
+        if time.time() - last_cleanup > 3600:
+            try:
+                capture.cleanup()
+                last_cleanup = time.time()
+            except Exception:
+                pass
 
 
 @app.on_event("startup")
@@ -187,23 +201,70 @@ def sync_now():
     return sync_all()
 
 
+def _require_device_token(request: Request) -> str:
+    token = request.headers.get("x-sync-token")
+    if not token:
+        auth_h = request.headers.get("authorization") or ""
+        if auth_h.lower().startswith("bearer "):
+            token = auth_h[7:].strip()
+    device_id = sync_api.authenticate_device(token)
+    if not device_id:
+        raise HTTPException(401, "invalid or missing device sync token")
+    return device_id
+
+
+@app.post("/api/v1/sync/push")
+async def sync_push(request: Request):
+    device_id = _require_device_token(request)
+    try:
+        batch = await request.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON body")
+    try:
+        res = sync_api.apply_batch(device_id, batch)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if res.get("affected_days"):
+        bump_revision(res["affected_days"])
+        if res.get("applied"):
+            llm_classify.start_background(on_done=_relabel_done)
+    return res
+
+
+@app.post("/api/v1/sync/capture-image")
+async def sync_capture_image(request: Request, capture_id: str, captured_at: str):
+    device_id = _require_device_token(request)
+    raw = await request.body()
+    expected_sha = request.headers.get("x-content-sha256")
+    try:
+        rel = sync_api.store_capture_image(device_id, capture_id, captured_at, raw, expected_sha)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "device_id": device_id, "capture_id": capture_id, "image": rel}
+
+
+@app.get("/api/v1/sync/devices")
+def sync_devices():
+    return {"devices": sync_api.list_devices()}
+
+
 # ---------------- projection cache ----------------
 
 import hashlib as _hl
 
 
 def _day_fingerprint(day: str) -> str:
-    """Change-detect: max event id / last update + overrides touching the day."""
-    # observed_at moves when an AW event's duration is updated in place
+    """Change-detect: durable day revisions + max event id / last update + overrides."""
+    prev_day = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+    rev = db.day_revision(day)
+    prev_rev = db.day_revision(prev_day)
     mx = db.q1("SELECT COUNT(*) || ':' || COALESCE(MAX(id),0) || '@' || COALESCE(MAX(observed_at),'') AS m "
                "FROM source_events WHERE day_key=?", (day,))
-    # events stored on the previous day can cross midnight into this day
     prev = db.q1("SELECT COUNT(*) || ':' || COALESCE(MAX(id),0) || '@' || COALESCE(MAX(observed_at),'') AS m "
-                 "FROM source_events WHERE day_key=?",
-                 ((dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat(),))
+                 "FROM source_events WHERE day_key=?", (prev_day,))
     ov = db.q1("SELECT COALESCE(MAX(id),0) AS m FROM manual_overrides "
                "WHERE day_key=? AND superseded_by IS NULL", (day,))["m"]
-    return f"{mx['m']}|{prev['m']}|{ov}|{projects.rules_version()}|v12"
+    return f"r{rev}.{prev_rev}|{mx['m']}|{prev['m']}|{ov}|{projects.rules_version()}|v13"
 
 
 def cached_timeline(day: str) -> dict:

@@ -53,11 +53,15 @@ SENSITIVE_APPS = [a.lower() for a in PRIVACY.get("sensitive_apps", [])]
 _CLS_DEFAULT = {
     # app id (lower-case) → activity category for windows that match no project
     "app_categories": {
-        "zotero": "文献阅读", "google-chrome": "网页浏览", "firefox": "网页浏览",
-        "com.mitchellh.ghostty": "终端·其他", "org.gnome.ptyxis": "终端·其他",
-        "org.gnome.texteditor": "文本编辑", "org.gnome.nautilus": "文件管理",
-        "jetbrains-pycharm": "PyCharm", "warp-taskbar": "系统", "org.gnome.settings": "系统",
-        "slack": "通信", "lark": "通信", "feishu": "通信",
+        "zotero": "文献阅读", "google-chrome": "网页浏览", "google chrome": "网页浏览",
+        "firefox": "网页浏览", "safari": "网页浏览",
+        "com.mitchellh.ghostty": "终端·其他", "ghostty": "终端·其他",
+        "org.gnome.ptyxis": "终端·其他", "iterm2": "终端·其他", "terminal": "终端·其他",
+        "org.gnome.texteditor": "文本编辑", "org.gnome.nautilus": "文件管理", "finder": "文件管理",
+        "jetbrains-pycharm": "PyCharm", "pycharm": "PyCharm",
+        "visual studio code": "代码编辑", "cursor": "代码编辑", "antigravity": "代码编辑",
+        "warp-taskbar": "系统", "org.gnome.settings": "系统",
+        "slack": "通信", "lark": "通信", "feishu": "通信", "wechat": "通信", "微信": "通信",
     },
     # category → title keywords (case-insensitive substrings)
     "category_keywords": {"个人事务": ["滴答清单", "ta-da"]},
@@ -115,6 +119,21 @@ OCR = osutil._merge({"engine": "screenpipe", "reocr_screenpipe": False,
 CAPTURE = {"enabled": False, "interval_sec": 60, "keep_days": 14, "max_width": 1600,
            "quality": 70, "skip_unchanged": True, **_web_cfg.get("capture", {})}
 CAPTURE_DIR = Path(osutil.expand(CAPTURE.get("dir") or CACHE_DIR / "captures"))
+
+# multi-device incremental sync (sender push + receiver token registry)
+SYNC = osutil._merge({
+    "device_id": "",
+    "push_url": "",
+    "token": "",
+    "token_env": "JOURNAL_SYNC_TOKEN",
+    "interval_sec": 300,
+    "include_images": True,
+    "batch_size": 200,
+    "timeout": 30,
+    "devices": {},          # receiver: {device_id: token}
+}, _web_cfg.get("sync", {}))
+SYNC_TOKEN = os.environ.get(SYNC.get("token_env") or "JOURNAL_SYNC_TOKEN") or _secrets.get(
+    SYNC.get("token_env") or "JOURNAL_SYNC_TOKEN", "") or SYNC.get("token", "")
 
 # project classification reuses the journal's own matcher module (REPO_ROOT is on sys.path)
 

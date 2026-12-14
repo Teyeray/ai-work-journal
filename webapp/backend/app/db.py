@@ -82,6 +82,163 @@ def migrate(conn: sqlite3.Connection) -> None:
         if v < 7:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_native_part ON source_events(source_key, json_extract(payload,'$.native_event_id'))")
             conn.execute("PRAGMA user_version = 7")
+        if v < 8:
+            _migrate_v8(conn)
+            conn.execute("PRAGMA user_version = 8")
+
+
+def _col_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate_v8(conn: sqlite3.Connection) -> None:
+    """Multi-device incremental sync schema: device_id, durable revisions,
+    transactional sender outbox triggers, and receiver checkpoints."""
+    ev_cols = _col_names(conn, "source_events")
+    if "device_id" not in ev_cols:
+        conn.execute("ALTER TABLE source_events ADD COLUMN device_id TEXT NOT NULL DEFAULT 'local'")
+    if "origin_seq" not in ev_cols:
+        conn.execute("ALTER TABLE source_events ADD COLUMN origin_seq INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_device_source ON source_events(device_id, source_key, day_key)")
+
+    sess_cols = _col_names(conn, "agent_sessions")
+    if "device_id" not in sess_cols:
+        conn.execute("ALTER TABLE agent_sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT 'local'")
+    if "last_seen_at" not in sess_cols:
+        conn.execute("ALTER TABLE agent_sessions ADD COLUMN last_seen_at TEXT")
+    if "rev" not in sess_cols:
+        conn.execute("ALTER TABLE agent_sessions ADD COLUMN rev INTEGER NOT NULL DEFAULT 1")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_device ON agent_sessions(device_id, source, status)")
+
+    cap_cols = _col_names(conn, "screen_captures")
+    if "device_id" not in cap_cols:
+        conn.execute("ALTER TABLE screen_captures ADD COLUMN device_id TEXT NOT NULL DEFAULT 'local'")
+    if "capture_id" not in cap_cols:
+        conn.execute("ALTER TABLE screen_captures ADD COLUMN capture_id TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_captures_device_cid "
+        "ON screen_captures(device_id, capture_id) WHERE capture_id IS NOT NULL"
+    )
+
+    conn.execute("""CREATE TABLE IF NOT EXISTS day_revisions (
+        day_key TEXT PRIMARY KEY,
+        rev INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL)""")
+
+    conn.execute("""CREATE TABLE IF NOT EXISTS sync_outbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        op TEXT NOT NULL,
+        entity TEXT NOT NULL,
+        source_key TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        payload_json TEXT,
+        created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_entity ON sync_outbox(entity, seq)")
+
+    conn.execute("""CREATE TABLE IF NOT EXISTS sync_receivers (
+        device_id TEXT PRIMARY KEY,
+        generation TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        last_push_at TEXT NOT NULL,
+        stats_json TEXT)""")
+
+    # Transactional sender change log triggers: capture every local insert/update/delete.
+    # Remote imports write device_id != 'local', so they never echo back into sync_outbox.
+    conn.executescript("""
+        CREATE TRIGGER IF NOT EXISTS trg_events_outbox_ins
+        AFTER INSERT ON source_events
+        WHEN NEW.device_id = 'local'
+        BEGIN
+            INSERT INTO sync_outbox(op, entity, source_key, event_key, payload_json, created_at)
+            VALUES('upsert', 'event', NEW.source_key, NEW.event_key,
+                   json_object(
+                       'id', NEW.id,
+                       'source_key', NEW.source_key,
+                       'event_key', NEW.event_key,
+                       'event_type', NEW.event_type,
+                       'occurred_at', NEW.occurred_at,
+                       'observed_at', NEW.observed_at,
+                       'day_key', NEW.day_key,
+                       'payload', NEW.payload
+                   ),
+                   COALESCE(NEW.observed_at, NEW.created_at));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_events_outbox_upd
+        AFTER UPDATE ON source_events
+        WHEN NEW.device_id = 'local' AND (
+            NEW.payload IS NOT OLD.payload
+            OR NEW.occurred_at IS NOT OLD.occurred_at
+            OR NEW.day_key IS NOT OLD.day_key
+            OR NEW.event_type IS NOT OLD.event_type
+        )
+        BEGIN
+            INSERT INTO sync_outbox(op, entity, source_key, event_key, payload_json, created_at)
+            VALUES('upsert', 'event', NEW.source_key, NEW.event_key,
+                   json_object(
+                       'id', NEW.id,
+                       'source_key', NEW.source_key,
+                       'event_key', NEW.event_key,
+                       'event_type', NEW.event_type,
+                       'occurred_at', NEW.occurred_at,
+                       'observed_at', NEW.observed_at,
+                       'day_key', NEW.day_key,
+                       'payload', NEW.payload
+                   ),
+                   COALESCE(NEW.observed_at, NEW.created_at));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_events_outbox_del
+        AFTER DELETE ON source_events
+        WHEN OLD.device_id = 'local'
+        BEGIN
+            INSERT INTO sync_outbox(op, entity, source_key, event_key, payload_json, created_at)
+            VALUES('delete', 'event', OLD.source_key, OLD.event_key,
+                   json_object(
+                       'source_key', OLD.source_key,
+                       'event_key', OLD.event_key,
+                       'event_type', OLD.event_type,
+                       'day_key', OLD.day_key,
+                       'file', json_extract(OLD.payload, '$.file')
+                   ),
+                   OLD.created_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_captures_outbox_ins
+        AFTER INSERT ON screen_captures
+        WHEN NEW.device_id = 'local' AND NEW.capture_id IS NOT NULL
+        BEGIN
+            INSERT INTO sync_outbox(op, entity, source_key, event_key, payload_json, created_at)
+            VALUES('upsert', 'capture', 'screen_captures', NEW.capture_id,
+                   json_object(
+                       'capture_id', NEW.capture_id,
+                       'captured_at', NEW.captured_at,
+                       'monitor', NEW.monitor,
+                       'app', NEW.app,
+                       'window', NEW.window,
+                       'image', NEW.image,
+                       'text', NEW.text,
+                       'engine', NEW.engine,
+                       'ocr_ms', NEW.ocr_ms,
+                       'error', NEW.error
+                   ),
+                   NEW.captured_at);
+        END;
+    """)
+
+
+def bump_day_revisions(days) -> None:
+    """Increment durable day revision counters inside the current transaction."""
+    ts = now_iso()
+    for d in sorted({x for x in days if x}):
+        ex("INSERT INTO day_revisions(day_key, rev, updated_at) VALUES(?, 1, ?) "
+           "ON CONFLICT(day_key) DO UPDATE SET rev = rev + 1, updated_at = excluded.updated_at",
+           (d, ts))
+
+
+def day_revision(day_key: str) -> int:
+    row = q1("SELECT rev FROM day_revisions WHERE day_key=?", (day_key,))
+    return int(row["rev"]) if row else 0
 
 
 def q(sql, params=()):
